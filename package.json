@@ -1,7 +1,7 @@
 {
   "name": "stream-unirradio",
   "productName": "Stream Radio",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "Aplicación de escritorio para transmitir radio en vivo hacia Zeno.fm y Centova Cast mediante Icecast o SHOUTcast",
   "main": "src/main/main.js",
   "author": "UNIR Radio",
@@ -29,10 +29,12 @@
       "package.json"
     ],
     "artifactName": "Stream-Radio-Setup-${version}.${ext}",
+    "electronLanguages": ["es", "en-US"],
     "extraResources": [
       {
         "from": "resources/ffmpeg/",
-        "to": "ffmpeg/"
+        "to": "ffmpeg/",
+        "filter": ["ffmpeg.exe"]
       }
     ],
     "win": {

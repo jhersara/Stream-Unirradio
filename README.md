@@ -2,7 +2,7 @@
 
 **Stream Radio** es una aplicación de escritorio para Windows, construida con Electron, que permite transmitir radio en vivo desde un micrófono o consola hacia Zeno.fm y servidores Centova Cast. La aplicación combina captura de audio nativa, FFmpeg, biblioteca de pistas, transiciones, grabación local opcional, monitorización profesional y actualización automática desde GitHub.
 
-> **Versión actual: v1.2.0**
+> **Versión actual: v1.4.0**
 
 [Repositorio principal](https://github.com/jhersara/Stream-Unirradio) · [Releases](https://github.com/jhersara/Stream-Unirradio/releases)
 
@@ -34,6 +34,36 @@ La configuración utiliza un selector de proveedor y campos dinámicos. Los dato
 
 En ventanas pequeñas, la navegación lateral se transforma en un menú desplegable sobre el contenido y la barra superior conserva los controles esenciales de emisión.
 
+## Novedades de la v1.4.0
+
+Esta versión reorganiza el proceso principal y reduce el consumo de recursos durante la emisión.
+
+### Rendimiento
+
+- **Vúmetro y espectro en el proceso principal.** Se eliminó el worker thread. El cálculo usa vistas `Int16Array` y tablas precalculadas de FFT, y cuesta unos 130 µs por llamada.
+- **Menos copias de audio.** Cada bloque capturado se copia una sola vez y la ganancia se aplica en sitio con saturación.
+- **Métricas solo cuando se ven.** Con la ventana minimizada solo se vigila el aire muerto, una vez por segundo. Vúmetro y espectro viajan en un único mensaje IPC.
+- **Disco sin bloqueos.** Configuración, historial, programación, biblioteca y episodios se mantienen en memoria y se escriben de forma asíncrona y atómica. El programador ya no lee disco cada 20 segundos.
+- **Formas de onda en caché.** Podcast Studio ya no lanza un FFmpeg por clip en cada redibujado del timeline.
+- **Menos memoria retenida.** El intro decodificado se libera tras usarse y los outros de más de 120 s no se pre-decodifican durante toda la sesión.
+- **Arranque más ligero.** `electron-updater` se carga bajo demanda y los procesos FFmpeg de análisis y exportación corren con prioridad baja.
+- **Instalador más pequeño.** Solo se incluye `ffmpeg.exe` (sin `ffplay` ni `ffprobe`) y únicamente los idiomas español e inglés de Electron.
+
+### Estabilidad
+
+- Tras una reconexión, el encoder recibe audio de nuevo; antes podía quedar bloqueado por contrapresión heredada.
+- Detener durante la conexión inicial cancela el arranque.
+- Una grabación local pendiente de guardar ya no impide iniciar otra transmisión: se guarda en la carpeta predeterminada.
+- El diálogo de guardado de la grabación vuelve a mostrarse al detener una transmisión grabada.
+- Un error de pipe (`EPIPE`) en el encoder o la grabación ya no puede interrumpir el proceso principal.
+
+### Arquitectura
+
+- `ffmpeg-stream.js` se dividió en módulos dentro de `src/main/services/stream/`.
+- El proceso principal se organiza en `app/`, `ipc/`, `services/`, `stores/` y `utils/`.
+- La ventana usa `sandbox: true` y se muestra al primer pintado.
+- Los manejadores IPC se registran una sola vez.
+
 ## Funciones principales
 
 | Área | Funcionalidad |
@@ -62,7 +92,7 @@ Selecciona el proveedor en **Configuración** según los datos que aparecen en e
 
 ### Diferencia operativa
 
-Icecast y SHOUTcast cumplen una función semejante, pero no utilizan el mismo protocolo de fuente. En Icecast, FFmpeg puede conectarse directamente usando una URL con mountpoint. En SHOUTcast, la aplicación separa la codificación MP3 del transporte y utiliza `src/main/shoutcast-source.js` para autenticar y enviar la fuente mediante el protocolo ICY.
+Icecast y SHOUTcast cumplen una función semejante, pero no utilizan el mismo protocolo de fuente. En Icecast, FFmpeg puede conectarse directamente usando una URL con mountpoint. En SHOUTcast, la aplicación separa la codificación MP3 del transporte y utiliza `src/main/services/providers/shoutcast-source.js` para autenticar y enviar la fuente mediante el protocolo ICY.
 
 ## Flujo de transmisión
 
@@ -139,16 +169,16 @@ Renderer (HTML/CSS/JS)
 Preload · contextBridge seguro
         │
         ▼
-IPC · handlers de la aplicación
+IPC · ipc/register.js y handlers por área
         │
-        ├── ffmpeg-stream.js · transmisión, pausa, intro, outro y grabación
-        ├── radio-providers.js · perfiles Zeno/Icecast/Centova/SHOUTcast
-        ├── shoutcast-source.js · puente TCP/ICY para SHOUTcast
-        ├── podcast-recorder.js · grabación directa de voz
-        ├── podcast-exporter.js · mezcla y exportación MP3
-        ├── library-manager.js · biblioteca persistente
-        ├── settings-store.js · configuración y contraseña cifrada
-        └── auto-updater.js · actualizaciones desde GitHub
+        ├── services/stream/      transmisión, pausa, intro, outro, reconexión y grabación
+        ├── services/audio/       captura nativa, DSP (vúmetro, espectro) y utilidades PCM
+        ├── services/providers/   perfiles Zeno/Icecast/Centova y puente SHOUTcast
+        ├── services/podcast/     grabación de voz, exportación y medición
+        ├── services/media/       biblioteca, análisis con FFmpeg y preescucha
+        ├── services/scheduler/   programación automática
+        ├── services/updater/     actualizaciones desde GitHub
+        └── stores/               configuración (contraseña cifrada), historial, programación y podcast
 ```
 
 La interfaz utiliza `contextIsolation` y expone únicamente APIs controladas a través de `src/preload/preload.js`. La contraseña de transmisión se cifra con `safeStorage` en Windows antes de guardarse en la configuración local.
@@ -168,14 +198,18 @@ Stream-Unirradio/
 └── src/
     ├── main/
     │   ├── main.js
-    │   ├── ffmpeg-stream.js
-    │   ├── radio-providers.js
-    │   ├── shoutcast-source.js
-    │   ├── podcast-recorder.js
-    │   ├── podcast-exporter.js
-    │   ├── library-manager.js
-    │   ├── settings-store.js
-    │   └── auto-updater.js
+    │   ├── app/             # ventana, protocolo streamradio://, diagnóstico
+    │   ├── ipc/             # canales IPC: register.js, events.js y handlers/
+    │   ├── services/
+    │   │   ├── audio/       # capture, dsp, pcm
+    │   │   ├── stream/      # lifecycle, connection, output, live-metrics...
+    │   │   ├── providers/   # radio-providers, shoutcast-source
+    │   │   ├── podcast/     # recorder, exporter, metrics
+    │   │   ├── media/       # library, probe, preview-store
+    │   │   ├── scheduler/
+    │   │   └── updater/
+    │   ├── stores/          # json-store, settings, history, schedule, podcast
+    │   └── utils/           # paths, process, limiter, fs
     ├── preload/
     │   └── preload.js
     └── renderer/
@@ -224,8 +258,8 @@ El release de Windows contiene normalmente el instalador `.exe`, `latest.yml` y 
 Los módulos JavaScript se validan con `node --check`. El proyecto también incluye pruebas para los perfiles de proveedores, el puente SHOUTcast y la salida MP3 de FFmpeg.
 
 ```bash
-node --check src/main/ffmpeg-stream.js
-node --check src/main/auto-updater.js
+node --check src/main/main.js
+node --check src/main/services/stream/lifecycle.js
 node test-radio-providers.js
 node test-shoutcast-source.js
 node test-ffmpeg-shoutcast-profile.js
@@ -248,4 +282,4 @@ Las pruebas de conexión real dependen de las credenciales del servidor de radio
 
 ## Licencia y publicación
 
-El proyecto es privado para uso de UNIR Radio y se distribuye mediante los Releases configurados en GitHub. Consulta las notas completas de la versión en [CHANGELOG.md](CHANGELOG.md) y descarga el instalador desde [Stream Radio v1.2.0](https://github.com/jhersara/Stream-Unirradio/releases/tag/v1.2.0).
+El proyecto es privado para uso de UNIR Radio y se distribuye mediante los Releases configurados en GitHub. Consulta las notas completas de la versión en [CHANGELOG.md](CHANGELOG.md) y descarga el instalador desde [Stream Radio v1.4.0](https://github.com/jhersara/Stream-Unirradio/releases/tag/v1.4.0).

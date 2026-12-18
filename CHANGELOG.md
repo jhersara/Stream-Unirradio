@@ -1,5 +1,33 @@
 # Historial de cambios
 
+## [1.4.0] — Reestructuración del proceso principal y menor consumo de recursos
+
+### Rendimiento
+
+- Vúmetro y espectro calculados en el proceso principal, sin worker thread, con vistas `Int16Array` y tablas FFT precalculadas (unos 130 µs por llamada).
+- Cada bloque de audio capturado se copia una sola vez y la ganancia se aplica en sitio con saturación.
+- Con la ventana minimizada solo se vigila el aire muerto, una vez por segundo; vúmetro y espectro viajan en un único mensaje IPC.
+- Configuración, historial, programación, biblioteca y episodios se mantienen en memoria y se escriben de forma asíncrona y atómica; el programador ya no lee disco cada 20 segundos.
+- Formas de onda de Podcast Studio en caché: ya no se lanza un FFmpeg por clip en cada redibujado del timeline.
+- El intro decodificado se libera tras usarse y los outros de más de 120 s no se pre-decodifican.
+- `electron-updater` se carga bajo demanda y los FFmpeg de análisis y exportación corren con prioridad baja.
+- Instalador más pequeño: solo `ffmpeg.exe` y los idiomas español e inglés de Electron.
+
+### Estabilidad
+
+- Tras una reconexión, el encoder recibe audio de nuevo; antes podía quedar bloqueado por contrapresión heredada.
+- Detener durante la conexión inicial cancela el arranque.
+- Una grabación local pendiente de guardar ya no impide iniciar otra transmisión: se guarda en la carpeta predeterminada.
+- El diálogo de guardado vuelve a mostrarse al detener una transmisión grabada.
+- Un error `EPIPE` en el encoder o la grabación ya no puede interrumpir el proceso principal.
+
+### Arquitectura
+
+- `ffmpeg-stream.js` dividido en módulos dentro de `src/main/services/stream/`.
+- Proceso principal organizado en `app/`, `ipc/`, `services/`, `stores/` y `utils/`.
+- La ventana usa `sandbox: true` y se muestra al primer pintado.
+- Los manejadores IPC se registran una sola vez.
+
 ## [1.3.2] — Corrección crítica de audio y responsividad
 
 ### Transmisión y grabación
