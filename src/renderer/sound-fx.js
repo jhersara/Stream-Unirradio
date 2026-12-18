@@ -7,15 +7,27 @@
  */
 (function () {
   let ctx = null;
+  let suspendTimer = null;
+  // Un AudioContext activo mantiene un hilo de audio y el dispositivo de salida
+  // trabajando aunque no suene nada. Se suspende al quedar en silencio.
+  const IDLE_SUSPEND_MS = 1500;
+
+  function scheduleSuspend() {
+    clearTimeout(suspendTimer);
+    suspendTimer = setTimeout(() => {
+      if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
+    }, IDLE_SUSPEND_MS);
+  }
 
   function getCtx() {
     if (!ctx) {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      ctx = new AudioContextClass();
+      ctx = new AudioContextClass({ latencyHint: 'interactive' });
     }
     if (ctx.state === 'suspended') {
-      ctx.resume();
+      ctx.resume().catch(() => {});
     }
+    scheduleSuspend();
     return ctx;
   }
 

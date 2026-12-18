@@ -30,6 +30,7 @@ const els = {
   vuPeakValue: document.getElementById('vu-peak-value'),
   vuStereoValue: document.getElementById('vu-stereo-value'),
   vuClipIndicator: document.getElementById('vu-clip-indicator'),
+  vuClipValue: document.querySelector('#vu-clip-indicator strong'),
   signalQuality: document.getElementById('signal-quality'),
   spectrumMeter: document.getElementById('spectrum-meter'),
 
@@ -204,7 +205,10 @@ let providerCatalog = [
 
 // Motor visual de audio. Los eventos IPC solo actualizan objetivos; el pintado
 // ocurre en un unico requestAnimationFrame para evitar saltos y no competir
-// con el hot path de captura/FFmpeg.
+// con el hot path de captura/FFmpeg. El bucle solo corre mientras el monitor
+// esta a la vista y algo se mueve: en silencio, en otra vista o con la ventana
+// oculta se duerme y no consume CPU.
+let currentView = 'studio';
 const audioVisualState = {
   vuTarget: 0,
   vuDisplay: 0,
@@ -214,10 +218,15 @@ const audioVisualState = {
   spectrumDisplay: new Array(SPECTRUM_BAND_COUNT).fill(0),
   spectrumPeak: new Array(SPECTRUM_BAND_COUNT).fill(0),
   spectrumPeakUntil: new Array(SPECTRUM_BAND_COUNT).fill(0),
+  // Ultimo valor escrito en el DOM por barra: solo se toca el estilo si cambia.
+  paintedScale: new Array(SPECTRUM_BAND_COUNT).fill(''),
+  paintedOpacity: new Array(SPECTRUM_BAND_COUNT).fill(''),
+  paintedPeak: new Array(SPECTRUM_BAND_COUNT).fill(false),
   lastFrameAt: 0,
   lastPaintAt: 0,
   rafId: 0,
-  isActive: false,
+  visible: true,
+  metricsDemandSent: null,
   reducedMotion: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
 };
 
@@ -235,6 +244,8 @@ function paintIcons(root = document) {
 // Navegacion entre vistas
 // ---------------------------------------------------------------------------
 function switchView(viewName) {
+  currentView = viewName;
+  syncMetricsVisibility();
   els.navItems.forEach((btn) => {
     btn.classList.toggle('activity-item-active', btn.dataset.view === viewName);
   });
@@ -404,8 +415,33 @@ els.modalOverlay.addEventListener('click', (event) => {
 });
 
 // ---------------------------------------------------------------------------
+// Escrituras al DOM solo cuando el valor cambia. A 10-20 actualizaciones por
+// segundo, reescribir el mismo texto/estilo invalida estilos y repinta sin
+// necesidad; comparar antes es mucho mas barato.
+// ---------------------------------------------------------------------------
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function setClassName(el, className) {
+  if (el && el.className !== className) el.className = className;
+}
+
+const levelCache = new WeakMap();
+
+function setLevelVar(el, value) {
+  if (!el) return;
+  const next = value.toFixed(3);
+  if (levelCache.get(el) === next) return;
+  levelCache.set(el, next);
+  el.style.setProperty('--vu-level', next);
+}
+
+// ---------------------------------------------------------------------------
 // Vumetro segmentado (reutilizado para el vumetro real y la prueba de mic)
 // ---------------------------------------------------------------------------
+const segmentStates = new WeakMap();
+
 function buildSegmentedMeter(container, count) {
   container.innerHTML = '';
   for (let i = 0; i < count; i += 1) {
@@ -413,22 +449,33 @@ function buildSegmentedMeter(container, count) {
     seg.className = 'vu-segment';
     container.appendChild(seg);
   }
+  segmentStates.set(container, new Array(count).fill('vu-segment'));
 }
 
+// Calcula la clase final de cada segmento y solo la escribe si cambio: con el
+// nivel estable no se toca ningun nodo.
 function paintSegmentedMeter(container, count, peak, peakHold = 0) {
   const segments = container.children;
+  let painted = segmentStates.get(container);
+  if (!painted || painted.length !== segments.length) {
+    painted = new Array(segments.length).fill('');
+    segmentStates.set(container, painted);
+  }
   const litCount = Math.round(Math.min(1, Math.max(0, peak)) * count);
   const holdIndex = peakHold > 0 ? Math.min(count - 1, Math.max(0, Math.round(peakHold * count) - 1)) : -1;
   for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    seg.classList.remove('is-lit-green', 'is-lit-yellow', 'is-lit-red', 'is-peak-hold');
+    let className = 'vu-segment';
     if (i < litCount) {
       const ratio = i / count;
-      if (ratio < 0.6) seg.classList.add('is-lit-green');
-      else if (ratio < 0.85) seg.classList.add('is-lit-yellow');
-      else seg.classList.add('is-lit-red');
+      if (ratio < 0.6) className += ' is-lit-green';
+      else if (ratio < 0.85) className += ' is-lit-yellow';
+      else className += ' is-lit-red';
     }
-    if (i === holdIndex && i >= litCount) seg.classList.add('is-peak-hold');
+    if (i === holdIndex && i >= litCount) className += ' is-peak-hold';
+    if (painted[i] !== className) {
+      segments[i].className = className;
+      painted[i] = className;
+    }
   }
 }
 
@@ -450,70 +497,122 @@ function smoothToward(current, target, deltaSeconds, attackRate, releaseRate) {
   return current + (target - current) * amount;
 }
 
-function renderProfessionalVu(now, deltaSeconds) {
-  const target = audioVisualState.vuTarget;
-  audioVisualState.vuDisplay = audioVisualState.reducedMotion
-    ? target
-    : smoothToward(audioVisualState.vuDisplay, target, deltaSeconds, 22, 8);
+// Por debajo de esta diferencia el movimiento ya no se ve (menos de un
+// segmento del vumetro, menos de medio pixel en el espectro).
+const VISUAL_SETTLE_EPSILON = 0.003;
+const SPECTRUM_MIN_SCALE = 3 / 54;
+const isSettled = (a, b) => Math.abs(a - b) < VISUAL_SETTLE_EPSILON;
 
-  if (target >= audioVisualState.vuPeakHold) {
-    audioVisualState.vuPeakHold = target;
-    audioVisualState.vuPeakHoldUntil = now + 1100;
-  } else if (now > audioVisualState.vuPeakHoldUntil) {
-    audioVisualState.vuPeakHold = smoothToward(audioVisualState.vuPeakHold, target, deltaSeconds, 10, 2.8);
+/** Pinta el vumetro; devuelve true si ya llego a reposo. */
+function renderProfessionalVu(now, deltaSeconds) {
+  const state = audioVisualState;
+  const target = state.vuTarget;
+  state.vuDisplay = state.reducedMotion
+    ? target
+    : smoothToward(state.vuDisplay, target, deltaSeconds, 22, 8);
+
+  if (target >= state.vuPeakHold) {
+    state.vuPeakHold = target;
+    state.vuPeakHoldUntil = now + 1100;
+  } else if (now > state.vuPeakHoldUntil) {
+    state.vuPeakHold = smoothToward(state.vuPeakHold, target, deltaSeconds, 10, 2.8);
   }
 
-  paintSegmentedMeter(els.vuMeter, VU_SEGMENT_COUNT, audioVisualState.vuDisplay, audioVisualState.vuPeakHold);
-  els.vuMeter.style.setProperty('--vu-level', String(audioVisualState.vuDisplay));
-  if (els.vuPeakValue) els.vuPeakValue.textContent = formatDb(normalizedToDbForUi(audioVisualState.vuPeakHold));
+  const settled = isSettled(state.vuDisplay, target) && isSettled(state.vuPeakHold, target);
+  if (settled) {
+    state.vuDisplay = target;
+    state.vuPeakHold = target;
+  }
+
+  paintSegmentedMeter(els.vuMeter, VU_SEGMENT_COUNT, state.vuDisplay, state.vuPeakHold);
+  setLevelVar(els.vuMeter, state.vuDisplay);
+  setText(els.vuPeakValue, formatDb(normalizedToDbForUi(state.vuPeakHold)));
+  return settled;
 }
 
+/**
+ * Pinta el espectro con transform/opacity (solo composicion, sin recalcular
+ * layout) y solo en las barras que cambiaron. Devuelve true en reposo.
+ */
 function renderProfessionalSpectrum(now, deltaSeconds) {
+  const state = audioVisualState;
   const bars = els.spectrumMeter.children;
+  let settled = true;
   for (let i = 0; i < bars.length; i += 1) {
-    const target = audioVisualState.spectrumTarget[i] || 0;
-    const current = audioVisualState.spectrumDisplay[i] || 0;
-    audioVisualState.spectrumDisplay[i] = audioVisualState.reducedMotion
+    const target = state.spectrumTarget[i] || 0;
+    const current = state.spectrumDisplay[i] || 0;
+    let display = state.reducedMotion
       ? target
       : smoothToward(current, target, deltaSeconds, 18 + (i / bars.length) * 5, 5.5 + (i / bars.length) * 2.5);
 
-    if (target >= (audioVisualState.spectrumPeak[i] || 0)) {
-      audioVisualState.spectrumPeak[i] = target;
-      audioVisualState.spectrumPeakUntil[i] = now + 420;
-    } else if (now > audioVisualState.spectrumPeakUntil[i]) {
-      audioVisualState.spectrumPeak[i] = smoothToward(audioVisualState.spectrumPeak[i], target, deltaSeconds, 8, 3);
+    // Una banda en silencio no cuenta como pico (si no, todas brillarian).
+    if (target > 0.01 && target >= (state.spectrumPeak[i] || 0)) {
+      state.spectrumPeak[i] = target;
+      state.spectrumPeakUntil[i] = now + 420;
+    } else if (now > state.spectrumPeakUntil[i]) {
+      state.spectrumPeak[i] = smoothToward(state.spectrumPeak[i] || 0, target, deltaSeconds, 8, 3);
     }
 
-    const value = Math.min(1, Math.max(0, audioVisualState.spectrumDisplay[i]));
+    if (isSettled(display, target) && isSettled(state.spectrumPeak[i], target)) {
+      display = target;
+    } else {
+      settled = false;
+    }
+    state.spectrumDisplay[i] = display;
+
+    const value = Math.min(1, Math.max(0, display));
     const bar = bars[i];
-    bar.style.height = `${Math.max(3, value * 54)}px`;
-    bar.style.opacity = String(.52 + value * .48);
-    bar.style.setProperty('--bar-energy', String(value));
-    bar.classList.toggle('is-spectrum-peak', now < audioVisualState.spectrumPeakUntil[i]);
+    const scale = Math.max(SPECTRUM_MIN_SCALE, value).toFixed(3);
+    if (state.paintedScale[i] !== scale) {
+      state.paintedScale[i] = scale;
+      bar.style.transform = `scaleY(${scale})`;
+    }
+    const opacity = (.52 + value * .48).toFixed(2);
+    if (state.paintedOpacity[i] !== opacity) {
+      state.paintedOpacity[i] = opacity;
+      bar.style.opacity = opacity;
+    }
+    const isPeak = now < state.spectrumPeakUntil[i];
+    if (state.paintedPeak[i] !== isPeak) {
+      state.paintedPeak[i] = isPeak;
+      bar.classList.toggle('is-spectrum-peak', isPeak);
+    }
   }
+  return settled;
+}
+
+function canRunAudioVisual() {
+  return audioVisualState.visible && !document.hidden;
 }
 
 function audioVisualFrame(now) {
-  if (!audioVisualState.isActive) {
-    audioVisualState.rafId = 0;
-    audioVisualState.lastFrameAt = 0;
-    audioVisualState.lastPaintAt = 0;
+  const state = audioVisualState;
+  state.rafId = 0;
+  if (!canRunAudioVisual()) {
+    state.lastFrameAt = 0;
+    state.lastPaintAt = 0;
     return;
   }
 
-  if (!audioVisualState.lastFrameAt) audioVisualState.lastFrameAt = now;
-  const deltaSeconds = Math.min(.12, Math.max(.001, (now - audioVisualState.lastFrameAt) / 1000));
-  audioVisualState.lastFrameAt = now;
+  if (!state.lastFrameAt) state.lastFrameAt = now;
+  const deltaSeconds = Math.min(.12, Math.max(.001, (now - state.lastFrameAt) / 1000));
+  state.lastFrameAt = now;
 
   // El audio se actualiza más rápido que lo que necesita la pantalla. Limitar
   // el pintado a 20 FPS mantiene una animación fluida con mucho menos CPU.
-  if (!audioVisualState.lastPaintAt || now - audioVisualState.lastPaintAt >= 50) {
-    audioVisualState.lastPaintAt = now;
-    renderProfessionalVu(now, deltaSeconds);
-    renderProfessionalSpectrum(now, deltaSeconds);
+  if (!state.lastPaintAt || now - state.lastPaintAt >= 50) {
+    state.lastPaintAt = now;
+    const vuSettled = renderProfessionalVu(now, deltaSeconds);
+    const spectrumSettled = renderProfessionalSpectrum(now, deltaSeconds);
+    if (vuSettled && spectrumSettled) {
+      // Todo en reposo: el bucle se duerme hasta que lleguen nuevos niveles.
+      state.lastFrameAt = 0;
+      state.lastPaintAt = 0;
+      return;
+    }
   }
 
-  audioVisualState.rafId = window.requestAnimationFrame(audioVisualFrame);
+  state.rafId = window.requestAnimationFrame(audioVisualFrame);
 }
 
 function stopAudioVisualFrame() {
@@ -525,27 +624,38 @@ function stopAudioVisualFrame() {
   audioVisualState.lastPaintAt = 0;
 }
 
-function setAudioVisualActive(active) {
-  audioVisualState.isActive = Boolean(active);
-  if (audioVisualState.isActive && !document.hidden) {
-    if (!audioVisualState.rafId) audioVisualState.rafId = window.requestAnimationFrame(audioVisualFrame);
-    return;
+/** Despierta el bucle si el monitor esta a la vista (llamar al cambiar objetivos). */
+function wakeAudioVisual() {
+  if (canRunAudioVisual() && !audioVisualState.rafId) {
+    audioVisualState.rafId = window.requestAnimationFrame(audioVisualFrame);
   }
-  stopAudioVisualFrame();
+}
+
+/**
+ * El vumetro/espectro solo se ven en Estudio con la ventana completa. Fuera de
+ * ahi se avisa al proceso principal para que deje de calcular el FFT y de
+ * enviar mensajes IPC, y el bucle de pintado se detiene.
+ */
+function syncMetricsVisibility() {
+  const visible = currentView === 'studio' && !isCompactMode;
+  audioVisualState.visible = visible;
+  if (audioVisualState.metricsDemandSent !== visible) {
+    audioVisualState.metricsDemandSent = visible;
+    window.streamAPI.setMetricsDemand?.(visible);
+  }
+  if (visible) wakeAudioVisual();
+  else stopAudioVisualFrame();
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    stopAudioVisualFrame();
-  } else if (audioVisualState.isActive && !audioVisualState.rafId) {
-    audioVisualState.rafId = window.requestAnimationFrame(audioVisualFrame);
-  }
+  if (document.hidden) stopAudioVisualFrame();
+  else wakeAudioVisual();
 });
 
 // ---------------------------------------------------------------------------
-// Ecualizador de espectro: barras de altura variable, una por banda de
-// frecuencia (ver computeSpectrum en ffmpeg-stream.js). Se construyen una
-// sola vez y solo se les cambia la altura en cada evento.
+// Ecualizador de espectro: barras de altura fija escaladas con transform, una
+// por banda de frecuencia (ver computeSpectrum en services/audio/dsp.js). Se
+// construyen una sola vez.
 // ---------------------------------------------------------------------------
 function buildSpectrumMeter() {
   els.spectrumMeter.innerHTML = '';
@@ -554,6 +664,9 @@ function buildSpectrumMeter() {
     bar.className = 'spectrum-bar';
     els.spectrumMeter.appendChild(bar);
   }
+  audioVisualState.paintedScale.fill('');
+  audioVisualState.paintedOpacity.fill('');
+  audioVisualState.paintedPeak.fill(false);
 }
 
 function updateSpectrumMeter(bands) {
@@ -649,7 +762,6 @@ function syncBroadcastControls(kind) {
 
 function setOnAirState(kind, elapsedSeconds) {
   const preset = STATUS_PRESETS[kind] || STATUS_PRESETS.idle;
-  setAudioVisualActive(kind !== 'idle' && kind !== 'error');
   syncBroadcastControls(kind);
   els.onairDot.className = `onair-dot ${preset.dotClass}`.trim();
   els.onairStatus.textContent = preset.text;
@@ -678,14 +790,17 @@ function setOnAirState(kind, elapsedSeconds) {
     if (els.vuStereoValue) els.vuStereoValue.textContent = '-inf / -inf';
     if (els.vuClipIndicator) {
       els.vuClipIndicator.classList.remove('is-clipping');
-      els.vuClipIndicator.querySelector('strong').textContent = 'NO';
+      setText(els.vuClipValue, 'NO');
     }
+    // Sin senal: el bucle visual hace caer los medidores a cero y se duerme.
+    wakeAudioVisual();
   }
 
   if (typeof elapsedSeconds === 'number') {
-    els.onairTimer.textContent = formatClock(elapsedSeconds);
-    els.statusbarTimer.textContent = formatClock(elapsedSeconds);
-    els.compactTimer.textContent = formatClock(elapsedSeconds);
+    const clock = formatClock(elapsedSeconds);
+    setText(els.onairTimer, clock);
+    setText(els.statusbarTimer, clock);
+    setText(els.compactTimer, clock);
   }
 }
 
@@ -1677,37 +1792,49 @@ window.streamAPI.onStatus((payload) => {
   }
 });
 
-window.streamAPI.onVuLevel((payload) => {
-  // payload: { peak, db, rmsDb, leftDb, rightDb, clip }.
-  const peak = Math.min(1, Math.max(0, Number(payload.peak) || 0));
+const SIGNAL_QUALITY = {
+  clip: { text: 'SATURANDO', className: 'signal-quality is-clip' },
+  good: { text: 'SEÑAL ESTABLE', className: 'signal-quality is-good' },
+  low: { text: 'SEÑAL BAJA', className: 'signal-quality is-low' },
+  none: { text: 'SIN SEÑAL', className: 'signal-quality' }
+};
+
+function handleVuMetrics(vu) {
+  // vu: { peak, db, rmsDb, leftDb, rightDb, clip }.
+  const peak = Math.min(1, Math.max(0, Number(vu.peak) || 0));
   audioVisualState.vuTarget = peak;
-  els.vuMeter.setAttribute('aria-valuenow', String(payload.db));
-  els.vuDbValue.textContent = formatDb(Number(payload.db));
-  if (els.vuRmsValue) els.vuRmsValue.textContent = formatDb(Number(payload.rmsDb));
-  if (els.vuStereoValue) els.vuStereoValue.textContent = `${formatDb(Number(payload.leftDb)).replace(' dB', '')} / ${formatDb(Number(payload.rightDb)).replace(' dB', '')}`;
+  // Las lecturas de texto solo importan si el monitor esta a la vista.
+  if (!audioVisualState.visible) return;
+
+  const db = Number(vu.db);
+  const ariaValue = String(Math.round(db * 10) / 10);
+  if (els.vuMeter.getAttribute('aria-valuenow') !== ariaValue) els.vuMeter.setAttribute('aria-valuenow', ariaValue);
+  setText(els.vuDbValue, formatDb(db));
+  setText(els.vuRmsValue, formatDb(Number(vu.rmsDb)));
+  setText(els.vuStereoValue, `${formatDb(Number(vu.leftDb)).replace(' dB', '')} / ${formatDb(Number(vu.rightDb)).replace(' dB', '')}`);
   if (els.vuClipIndicator) {
-    els.vuClipIndicator.classList.toggle('is-clipping', Boolean(payload.clip));
-    els.vuClipIndicator.querySelector('strong').textContent = payload.clip ? 'SÍ' : 'NO';
+    const clipping = Boolean(vu.clip);
+    if (els.vuClipIndicator.classList.contains('is-clipping') !== clipping) els.vuClipIndicator.classList.toggle('is-clipping', clipping);
+    setText(els.vuClipValue, clipping ? 'SÍ' : 'NO');
   }
 
-  const quality = payload.clip || peak >= 0.94
-    ? { text: 'SATURANDO', className: 'is-clip' }
-    : peak >= 0.12
-      ? { text: 'SEÑAL ESTABLE', className: 'is-good' }
-      : peak > 0.002
-        ? { text: 'SEÑAL BAJA', className: 'is-low' }
-        : { text: 'SIN SEÑAL', className: '' };
-  els.signalQuality.className = `signal-quality ${quality.className}`.trim();
-  els.signalQuality.textContent = quality.text;
-});
+  const quality = vu.clip || peak >= 0.94
+    ? SIGNAL_QUALITY.clip
+    : peak >= 0.12 ? SIGNAL_QUALITY.good : peak > 0.002 ? SIGNAL_QUALITY.low : SIGNAL_QUALITY.none;
+  setClassName(els.signalQuality, quality.className);
+  setText(els.signalQuality, quality.text);
+}
 
-window.streamAPI.onSpectrum((payload) => {
-  updateSpectrumMeter(payload.bands || []);
+window.streamAPI.onAudioMetrics((payload) => {
+  if (!payload) return;
+  if (payload.vu) handleVuMetrics(payload.vu);
+  if (payload.bands) updateSpectrumMeter(payload.bands);
+  wakeAudioVisual();
 });
 
 window.streamAPI.onPreviewVuLevel((payload) => {
   updateSegmentedMeter(els.micTestMeter, MIC_TEST_SEGMENT_COUNT, payload.peak);
-  els.micTestDb.textContent = payload.db <= -100 ? '-inf dB' : `${payload.db.toFixed(1)} dB`;
+  setText(els.micTestDb, payload.db <= -100 ? '-inf dB' : `${payload.db.toFixed(1)} dB`);
 });
 
 window.streamAPI.onDeadAir((payload) => {
@@ -1856,7 +1983,7 @@ podcastPreviewAudio.addEventListener('ended', stopPodcastSegmentPreview);
 function resetPodcastRecordingMeter() {
   if (!els.recordingMeter) return;
   paintSegmentedMeter(els.recordingMeter, 20, 0);
-  els.recordingMeter.style.setProperty('--vu-level', '0');
+  setLevelVar(els.recordingMeter, 0);
   els.recordingDb.textContent = '-inf dB';
   els.recordingRms.textContent = 'RMS -inf dB';
 }
@@ -1884,7 +2011,7 @@ function setPodcastRecordingUi(state, details = {}) {
     els.recordingHelp.className = 'recording-help';
     els.recordingHelp.textContent = 'Habla con normalidad. La captura se está guardando localmente y no sale por la transmisión.';
     if (!podcastRecordingUi.timerId) podcastRecordingUi.timerId = setInterval(() => {
-      els.recordingTimer.textContent = formatShort((Date.now() - podcastRecordingUi.startedAt) / 1000);
+      setText(els.recordingTimer, formatShort((Date.now() - podcastRecordingUi.startedAt) / 1000));
     }, 250);
   } else if (state === 'error') {
     els.recordingHelp.className = 'recording-help is-error';
@@ -1903,9 +2030,9 @@ function updatePodcastRecordingLevel(payload) {
   const peak = Math.min(1, Math.max(0, Number(payload.peak) || 0));
   podcastRecordingUi.level = peak;
   paintSegmentedMeter(els.recordingMeter, 20, peak);
-  els.recordingMeter.style.setProperty('--vu-level', String(peak));
-  els.recordingDb.textContent = formatDb(Number(payload.db));
-  els.recordingRms.textContent = `RMS ${formatDb(Number(payload.rmsDb))}`;
+  setLevelVar(els.recordingMeter, peak);
+  setText(els.recordingDb, formatDb(Number(payload.db)));
+  setText(els.recordingRms, `RMS ${formatDb(Number(payload.rmsDb))}`);
 }
 
 async function addRecordingToActiveEpisode(result) {
@@ -2538,7 +2665,7 @@ async function bootstrap() {
   buildSegmentedMeter(els.micTestMeter, MIC_TEST_SEGMENT_COUNT);
   buildSegmentedMeter(els.recordingMeter, 20);
   buildSpectrumMeter();
-  setAudioVisualActive(false);
+  syncMetricsVisibility();
   buildDayPicker();
   await loadDevices();
   await loadLibrary();
@@ -2577,6 +2704,7 @@ async function setCompactMode(enabled) {
   if (isCompactMode) {
     switchView('studio');
   }
+  syncMetricsVisibility();
 }
 
 els.btnToggleCompact.addEventListener('click', () => {
